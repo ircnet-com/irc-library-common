@@ -2,6 +2,7 @@ package com.ircnet.library.common.connection;
 
 import com.ircnet.library.common.configuration.ConfigurationModel;
 import com.ircnet.library.common.configuration.ServerModel;
+import com.ircnet.library.common.connection.ssl.SSLProvider;
 import lombok.Data;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +19,8 @@ public class IRCConnection {
     protected ConfigurationModel configurationModel;
     protected ServerModel currentServer;
     protected SocketChannel socketChannel;
+    protected volatile boolean isSSL;
+    private transient volatile SSLProvider ssl;
     protected String incompleteLine;
     protected ConnectionStatus connectionStatus;
     protected Date connectTime;
@@ -53,8 +56,20 @@ public class IRCConnection {
         return configurationModel;
     }
 
+    public SSLProvider getSsl() {
+        return ssl;
+    }
+
+    public void setSsl(SSLProvider ssl) {
+        this.ssl = ssl;
+    }
+
     public boolean isSSL() {
-        return false;
+        return isSSL;
+    }
+
+    public void setSSL(boolean ssl) {
+        this.isSSL = ssl;
     }
 
     public long nextInboundLineSeq() {

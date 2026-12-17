@@ -4,6 +4,9 @@ import com.ircnet.library.common.SettingConstants;
 import com.ircnet.library.common.SettingService;
 import com.ircnet.library.common.configuration.ConfigurationModel;
 import com.ircnet.library.common.configuration.IRCServerModel;
+import com.ircnet.library.common.configuration.ServerModel;
+import com.ircnet.library.common.connection.ssl.SSLProvider;
+import com.ircnet.library.common.connection.ssl.ExpiredCertificateSSLContext;
 import com.ircnet.library.common.event.*;
 import com.ircnet.library.common.parser.Parser;
 import org.apache.commons.lang3.ArrayUtils;
@@ -11,6 +14,10 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLParameters;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -19,6 +26,8 @@ import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
+import java.security.GeneralSecurityException;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -80,6 +89,9 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
 
                 if(ircConnection.isAborted()) {
                     LOGGER.info("Terminating connection for {}", ircConnection.getConfiguration().getUserId());
+                    if (ircConnection.getConnectionStatus() != ConnectionStatus.DISCONNECTED) {
+                        disconnect(ircConnection);
+                    }
                     iterator.remove();
                     continue;
                 }
@@ -121,6 +133,14 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
                 if (ircConnection.getSocketChannel() != null && ircConnection.getSocketChannel().isOpen()) {
                     SelectionKey selectionKey = ircConnection.getSocketChannel().register(selector, SelectionKey.OP_CONNECT);
                     selectionKey.attach(ircConnection);
+                    // A non-blocking connect can also complete immediately.
+                    if (ircConnection.getSocketChannel().isConnected()) {
+                        try {
+                            onTcpConnected(ircConnection, selectionKey);
+                        } catch (IOException | RuntimeException e) {
+                            connectionFailed(ircConnection, selectionKey, e);
+                        }
+                    }
                 }
             }
         }
@@ -170,90 +190,81 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
 
     protected void processReadySet(Set readySet) {
         Iterator iterator = readySet.iterator();
-
         while (iterator.hasNext()) {
             SelectionKey key = (SelectionKey) iterator.next();
+            // Remove even on disconnect or an exception.
+            iterator.remove();
             SocketChannel sc = (SocketChannel) key.channel();
             IRCConnection ircConnection = (IRCConnection) key.attachment();
-
             if (ircConnection == null) {
-                LOGGER.debug("Failed to find irc connection for socket channel {}", sc);
                 key.cancel();
                 try {
                     sc.close();
                 } catch (IOException e) {
                     LOGGER.debug("Could not close socket", e);
                 }
-                iterator.remove();
+                continue;
+            }
+            if (!key.isValid() || ircConnection.getSocketChannel() != sc) {
+                key.cancel();
                 continue;
             }
 
-            if (ircConnection.isSSL()) {
-                if(processSSLInput(ircConnection)) {
-                    iterator.remove();
-                    continue;
-                }
-            }
-
             try {
-                if (ircConnection.getConnectionStatus() == ConnectionStatus.CONNECTING && key.isConnectable()) {
-                    try {
-                        if (sc.isConnectionPending()) {
-                            sc.finishConnect();
-                        }
-                    } catch (IOException e) {
-                        key.cancel();
-                        try {
-                            sc.close();
-                        } catch (IOException e1) {
-                            LOGGER.debug("Failed to close socket", e1);
-                        }
-                        onDisconnect(ircConnection, e.getMessage());
+                if (key.isConnectable()) {
+                    if (sc.isConnectionPending() && !sc.finishConnect()) {
                         continue;
                     }
+                    onTcpConnected(ircConnection, key);
+                    continue;
+                }
 
-                    if (ircConnection.isSSL())
-                        setupSSL(ircConnection, key);
-
-                    onConnectionEstablished(ircConnection);
-                    key.interestOps(SelectionKey.OP_READ);
+                if (ircConnection.isSSL()) {
+                    // Encrypted connections must never fall through to the raw reader.
+                    if (!processSSLInput(ircConnection)) {
+                        throw new SSLException("TLS transport not initialized");
+                    }
+                    continue;
                 }
 
                 if (key.isReadable()) {
                     ByteBuffer bb = ByteBuffer.allocate(1024);
-
-                    try {
-                        if (sc.read(bb) == -1) {
-                            key.cancel();
-                            sc.close();
-                            onDisconnect(ircConnection, null);
-                            continue;
-                        }
-                    } catch (Exception e) {
-                        key.cancel();
-                        try {
-                            sc.close();
-                        } catch (IOException e1) {
-                            e1.printStackTrace();
-                        }
-                        onDisconnect(ircConnection, null);
-                        continue;
+                    int count = sc.read(bb);
+                    if (count < 0) {
+                        disconnect(ircConnection);
+                    } else if (count > 0) {
+                        bb.flip();
+                        processInput(ircConnection, bb);
                     }
-
-                    processInput(ircConnection, bb);
                 }
-            } catch (CancelledKeyException exception) {
-                // Ignore
-                exception.printStackTrace();
+            } catch (IOException | RuntimeException e) {
+                connectionFailed(ircConnection, key, e);
             }
+        }
+    }
 
-            iterator.remove();
+    private void onTcpConnected(IRCConnection connection, SelectionKey key) throws IOException {
+        key.interestOps(SelectionKey.OP_READ);
+        if (connection.isSSL()) {
+            setupSSL(connection, key);
+        } else {
+            onConnectionEstablished(connection);
+        }
+    }
+
+    private void connectionFailed(IRCConnection connection, SelectionKey key, Exception error) {
+        LOGGER.debug("Connection I/O failed", error);
+        key.cancel();
+        if (connection.getSocketChannel() == key.channel()) {
+            disconnect(connection);
         }
     }
 
     protected void processInput(IRCConnection ircConnection, ByteBuffer bb) {
-        String input = new String(bb.array());
-        input = input.replace("\u0000", "");
+        ByteBuffer data = bb.asReadOnlyBuffer();
+        byte[] bytes = new byte[data.remaining()];
+        data.get(bytes);
+        String input = new String(bytes).replace("\u0000", "");
 
         String parsableInput;
 
@@ -279,7 +290,48 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
             ircConnection.setIncompleteLine(lines[lines.length - 1]);
     }
 
-    protected void setupSSL(IRCConnection ircConnection, SelectionKey key) {
+    protected void setupSSL(IRCConnection ircConnection, SelectionKey key) throws IOException {
+        ServerModel server = ircConnection.getCurrentServer();
+        final SSLEngine engine;
+        try {
+            SSLContext context;
+            if (server.isSslAllowExpiredCertificate()) {
+                context = ExpiredCertificateSSLContext.create();
+                LOGGER.warn("Expired TLS server certificate exception enabled for {}:{}",
+                        server.getAddress(), server.getPort());
+            } else {
+                context = getSSLContext();
+            }
+            engine = context.createSSLEngine(server.getAddress(), server.getPort());
+        } catch (GeneralSecurityException e) {
+            throw new SSLException("Failed to initialize TLS context", e);
+        }
+        engine.setUseClientMode(true);
+        SSLParameters parameters = engine.getSSLParameters();
+        // Use the configured hostname, not the resolved IP, to verify the peer.
+        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        engine.setSSLParameters(parameters);
+
+        SSLProvider ssl = new SSLProvider(key, engine) {
+            @Override
+            public void onSuccess() {
+                LOGGER.debug("TLS handshake completed: {} / {}", engine.getSession().getProtocol(),
+                        engine.getSession().getCipherSuite());
+                onConnectionEstablished(ircConnection);
+            }
+
+            @Override
+            public void onInput(ByteBuffer decrypted) {
+                IRCConnectionServiceImpl.this.processInput(ircConnection, decrypted);
+            }
+        };
+        // Install the transport before starting I/O or invoking registration callbacks.
+        ircConnection.setSsl(ssl);
+        ssl.process(false);
+    }
+
+    protected SSLContext getSSLContext() throws NoSuchAlgorithmException {
+        return SSLContext.getDefault();
     }
 
     @Override
@@ -288,6 +340,8 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
         ConfigurationModel configurationModel = connection.getConfigurationModel();
         IRCServerModel server = findRandomIRCServer(configurationModel);
         connection.setCurrentServer(server);
+        connection.setSSL(server.isSsl());
+        connection.setSsl(null);
         EventContext<IRCConnection> eventContext = new EventContext<>(connection, null);
         InetAddress inetAddress;
 
@@ -318,7 +372,7 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
         connection.setConnectTime(new Date());
         connection.getSocketChannel().connect(inetSocketAddress);
         connection.setConnectionStatus(ConnectionStatus.CONNECTING);
-        connectionStatusChangedHandler.onDisconnect(connection, oldConnectionStatus);
+        connectionStatusChangedHandler.onConnecting(connection);
         eventBus.publishEvent(ConnectionStatusChangedEvent.builder()
                 .context(eventContext)
                 .oldStatus(oldConnectionStatus)
@@ -328,24 +382,33 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
 
     @Override
     public void onConnectionEstablished(IRCConnection connection) {
-        ConnectionStatus oldConnectionStatus = connection.getConnectionStatus();
-        connection.setConnectionStatus(ConnectionStatus.CONNECTION_ESTABLISHED);
-
-        if(!connection.isSSL()) {
-            // Connection to IRC established
-            EventContext<IRCConnection> eventContext = new EventContext<>(connection, null);
-            connectionStatusChangedHandler.onConnectionEstablished(connection);
-            eventBus.publishEvent(ConnectionStatusChangedEvent.builder()
-                    .context(eventContext)
-                    .oldStatus(oldConnectionStatus)
-                    .newStatus(connection.getConnectionStatus())
-                    .build());
+        // TCP alone is not an established IRC transport when TLS is requested.
+        SSLProvider ssl = connection.getSsl();
+        if (connection.isSSL() && (ssl == null || !ssl.isHandshakeComplete())) {
+            return;
         }
+        ConnectionStatus oldConnectionStatus = connection.getConnectionStatus();
+        if (oldConnectionStatus != ConnectionStatus.CONNECTING) {
+            return;
+        }
+        connection.setConnectionStatus(ConnectionStatus.CONNECTION_ESTABLISHED);
+        EventContext<IRCConnection> eventContext = new EventContext<>(connection, null);
+        connectionStatusChangedHandler.onConnectionEstablished(connection);
+        eventBus.publishEvent(ConnectionStatusChangedEvent.builder()
+                .context(eventContext)
+                .oldStatus(oldConnectionStatus)
+                .newStatus(connection.getConnectionStatus())
+                .build());
     }
 
     @Override
     public void onDisconnect(IRCConnection connection, String message) {
         ConnectionStatus oldConnectionStatus = connection.getConnectionStatus();
+        connection.setSsl(null);
+        connection.setIncompleteLine(null);
+        if (oldConnectionStatus == ConnectionStatus.DISCONNECTED) {
+            return;
+        }
         connection.setConnectionStatus(ConnectionStatus.DISCONNECTED);
         connection.setConnectTime(null);
 
@@ -369,7 +432,9 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
     @Override
     public void disconnect(IRCConnection connection) {
         try {
-            connection.getSocketChannel().close();
+            if (connection.getSocketChannel() != null) {
+                connection.getSocketChannel().close();
+            }
         } catch (IOException e) {
             LOGGER.debug("Failed to close socket", e);
         }
@@ -404,10 +469,18 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
         ByteBuffer bb = ByteBuffer.wrap((text+"\r\n").getBytes());
 
         try {
-            connection.socketChannel.write(bb);
-            LOGGER.debug("Sent: {}", text);
-        } catch (IOException e) {
-            LOGGER.debug("Failed to close socket", e);
+            SSLProvider ssl = connection.getSsl();
+            if (connection.isSSL() || ssl != null) {
+                if (ssl == null || !ssl.isHandshakeComplete()) {
+                    throw new SSLException("TLS handshake not complete");
+                }
+                ssl.sendAsync(bb);
+            } else {
+                connection.socketChannel.write(bb);
+            }
+            LOGGER.debug("Sent: {}", text.regionMatches(true, 0, "PASS ", 0, 5) ? "PASS <redacted>" : text);
+        } catch (IOException | CancelledKeyException e) {
+            LOGGER.debug("Failed to send IRC line", e);
         }
     }
 
@@ -447,7 +520,18 @@ public abstract class IRCConnectionServiceImpl implements IRCConnectionService {
 
     @Override
     public boolean processSSLInput(IRCConnection connection) {
-        return false;
+        SSLProvider ssl = connection.getSsl();
+        if (ssl == null) {
+            return false;
+        }
+        try {
+            ssl.processReady();
+        } catch (IOException | RuntimeException e) {
+            LOGGER.warn("TLS connection failed: {}", e.getMessage());
+            LOGGER.debug("TLS I/O failed", e);
+            disconnect(connection);
+        }
+        return true;
     }
 
     @Override

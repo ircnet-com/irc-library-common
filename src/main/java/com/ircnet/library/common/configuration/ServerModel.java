@@ -14,6 +14,7 @@ public abstract class ServerModel {
     protected Protocol protocol;
     protected String password;
     protected boolean ssl;
+    protected boolean sslAllowExpiredCertificate;
 
     public ServerModel() {
     }
